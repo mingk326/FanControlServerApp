@@ -1,0 +1,178 @@
+#!/bin/bash
+
+LOG_FILE="${TRIM_PKGVAR}/logs/script.log"
+PID_FILE="${TRIM_PKGVAR}/run/app.pid"
+SERVER_BIN="${TRIM_APPDEST}/server/fancontrolserver"
+
+# 确保日志目录存在
+mkdir -p "$(dirname "$LOG_FILE")"
+# 确保运行时状态目录存在
+mkdir -p "$(dirname "$PID_FILE")"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}"
+}
+
+# 安装依赖（仅在缺失时安装）
+install_deps() {
+    # 检查并安装 i2c-tools
+    if ! command -v i2cset &>/dev/null; then
+        log_msg "Installing i2c-tools..."
+        apt-get update -qq && apt-get install -y -qq i2c-tools 2>/dev/null
+    fi
+
+    # 检查并安装 python3-pygame
+    if ! python3 -c "import pygame" &>/dev/null 2>&1; then
+        log_msg "Installing python3-pygame..."
+        apt-get install -y -qq python3-pygame 2>/dev/null || pip3 install pygame 2>/dev/null
+    fi
+
+    # 检查并安装中文字体
+    if [ ! -f /usr/share/fonts/truetype/wqy/wqy-microhei.ttc ]; then
+        log_msg "Installing fonts-wqy-microhei..."
+        apt-get install -y -qq fonts-wqy-microhei 2>/dev/null
+    fi
+
+    # 加载 i2c-dev 内核模块
+    if ! lsmod | grep -q i2c_dev; then
+        log_msg "Loading i2c-dev module..."
+        modprobe i2c-dev 2>/dev/null
+    fi
+}
+
+# 授予 hwmon 设备读写权限
+grant_hwmon_permissions() {
+    for hwmon_dir in /sys/class/hwmon/hwmon*; do
+        [ -d "$hwmon_dir" ] || continue
+        for f in "$hwmon_dir"/pwm* "$hwmon_dir"/fan*_input "$hwmon_dir"/temp*_input; do
+            [ -e "$f" ] && chmod 666 "$f" 2>/dev/null
+        done
+    done
+    # I2C 设备权限
+    for i2c_dev in /dev/i2c-*; do
+        [ -e "$i2c_dev" ] && chmod 666 "$i2c_dev" 2>/dev/null
+    done
+    # Framebuffer 权限
+    chmod 666 /dev/fb0 2>/dev/null
+    # Backlight 权限
+    for bl in /sys/class/backlight/*/brightness; do
+        [ -e "$bl" ] && chmod 666 "$bl" 2>/dev/null
+    done
+    for bl in /sys/class/backlight/*/bl_power; do
+        [ -e "$bl" ] && chmod 666 "$bl" 2>/dev/null
+    done
+}
+
+start_process() {
+    if status; then
+        return 0
+    fi
+
+    if [ ! -f "${SERVER_BIN}" ]; then
+        log_msg "Server binary not found: ${SERVER_BIN}"
+        if [ -n "${TRIM_TEMP_LOGFILE}" ]; then
+            printf "%s\n" "Server binary not found: ${SERVER_BIN}" > "${TRIM_TEMP_LOGFILE}"
+        fi
+        return 1
+    fi
+
+    if [ ! -x "${SERVER_BIN}" ]; then
+        chmod +x "${SERVER_BIN}" 2>/dev/null
+    fi
+
+    # 安装依赖
+    install_deps
+
+    # 授予硬件访问权限
+    grant_hwmon_permissions
+
+    # 确保 target 目录存在（用于 Unix Socket 和 Python 脚本）
+    mkdir -p "${TRIM_APPDEST}/target"
+
+    log_msg "Starting process ..."
+    log_msg "Server binary path: ${SERVER_BIN}"
+    # 直接运行二进制，不重定向输出（程序输出将显示在终端）
+    "${SERVER_BIN}" &
+    printf "%s" "$!" > "${PID_FILE}"
+    return 0
+}
+
+stop_process() {
+    log_msg "Stopping process ..."
+
+    # 停止屏幕显示进程
+    pkill -f "screen_display.py" 2>/dev/null
+    pkill -f "screen_receiver.py" 2>/dev/null
+
+    if [ -r "${PID_FILE}" ]; then
+        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+
+        log_msg "pid=${pid}"
+        if ! check_process "${pid}"; then
+            rm -f "${PID_FILE}"
+            log_msg "remove pid file 1"
+            return
+        fi
+
+        log_msg "send TERM signal to PID:${pid}..."
+        kill -TERM "${pid}" 2>/dev/null
+
+        local count=0
+        while check_process "${pid}" && [ "${count}" -lt 10 ]; do
+            sleep 1
+            count=$((count + 1))
+            log_msg "waiting process terminal... (${count}s/10s)"
+        done
+
+        if check_process "${pid}"; then
+            log_msg "send KILL signal to PID:${pid}..."
+            kill -KILL "${pid}" 2>/dev/null
+            sleep 1
+        fi
+
+        rm -f "${PID_FILE}"
+        log_msg "process stopped, pid file removed"
+    fi
+
+    return 0
+}
+
+check_process() {
+    local pid="$1"
+    if kill -0 "${pid}" 2>/dev/null; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+status() {
+    if [ -f "${PID_FILE}" ]; then
+        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+        if check_process "${pid}"; then
+            return 0
+        else
+            rm -f "${PID_FILE}"
+        fi
+    fi
+    return 1
+}
+
+case "$1" in
+start)
+    start_process
+    ;;
+stop)
+    stop_process
+    ;;
+status)
+    if status; then
+        exit 0
+    else
+        exit 3
+    fi
+    ;;
+*)
+    exit 1
+    ;;
+esac
