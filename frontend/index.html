@@ -286,7 +286,7 @@
             </button>
         </nav>
         <div id="sidebar-footer" class="p-4 border-t border-slate-700 text-xs text-slate-500 overflow-hidden">
-            <div class="whitespace-nowrap">版本 v2.0.5</div>
+            <div class="whitespace-nowrap">版本 v2.2.3</div>
             <div class="mt-1 whitespace-nowrap">Powered by fnOS</div>
         </div>
     </aside>
@@ -786,27 +786,24 @@
                 </button>
             </header>
 
-            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                <!-- 屏幕预览 -->
-                <div class="lg:col-span-2 bg-slate-800 rounded-xl p-6 border border-slate-700">
-                    <div class="flex items-center justify-between mb-4">
-                        <h3 class="text-lg font-semibold">屏幕预览</h3>
-                        <button id="screen-refresh-preview" class="text-sm text-sky-400 hover:text-sky-300">刷新预览</button>
-                    </div>
-                    <div class="flex justify-center bg-black rounded-lg p-4">
-                        <img id="screen-preview-img" src="" alt="屏幕预览" class="max-h-96 border border-slate-700 rounded" style="display:none;">
-                        <div id="screen-preview-placeholder" class="text-slate-500 py-32">屏幕未启动</div>
-                    </div>
+            <!-- 屏幕状态指示器 -->
+            <div class="bg-slate-800 rounded-xl p-4 border border-slate-700 mb-6 flex items-center justify-between">
+                <div class="flex items-center gap-3">
+                    <div id="screen-mode-indicator" class="w-3 h-3 rounded-full bg-slate-500 transition-colors"></div>
+                    <span class="text-sm text-slate-400">当前屏幕状态</span>
                 </div>
+                <span id="screen-mode-label" class="text-sm font-medium text-slate-300">检测中...</span>
+            </div>
 
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 <!-- 屏幕控制 -->
                 <div class="space-y-6">
                     <!-- 开关控制 -->
                     <div class="bg-slate-800 rounded-xl p-6 border border-slate-700">
                         <h3 class="text-lg font-semibold mb-4">开关控制</h3>
                         <div class="space-y-2">
-                            <button id="screen-start-btn" class="w-full py-2.5 bg-green-600 hover:bg-green-700 rounded-lg font-medium transition-colors">启动屏幕</button>
-                            <button id="screen-stop-btn" class="w-full py-2.5 bg-red-600 hover:bg-red-700 rounded-lg font-medium transition-colors">停止屏幕</button>
+                            <button id="screen-start-btn" class="w-full py-2.5 bg-green-600 hover:bg-green-700 rounded-lg font-medium transition-colors">启动屏幕触摸模式</button>
+                            <button id="screen-stop-btn" class="w-full py-2.5 bg-red-600 hover:bg-red-700 rounded-lg font-medium transition-colors">关闭屏幕触摸模式</button>
                             <div class="grid grid-cols-2 gap-2">
                                 <button id="screen-off-btn" class="py-2 bg-slate-700 hover:bg-slate-600 rounded-lg text-sm transition-colors">息屏</button>
                                 <button id="screen-wake-btn" class="py-2 bg-slate-700 hover:bg-slate-600 rounded-lg text-sm transition-colors">唤醒</button>
@@ -818,21 +815,23 @@
                     <!-- 亮度控制 -->
                     <div class="bg-slate-800 rounded-xl p-6 border border-slate-700">
                         <h3 class="text-lg font-semibold mb-4">亮度调节</h3>
-                        <div class="flex items-center justify-between text-sm mb-2">
+                        <div class="flex items-center justify-between text-sm mb-3">
                             <span class="text-slate-400">当前亮度</span>
-                            <span id="brightness-val" class="font-mono text-sky-400">80%</span>
+                            <span id="brightness-val" class="font-mono text-sky-400">50%</span>
                         </div>
-                        <input type="range" id="screen-brightness" min="0" max="100" value="80" class="w-full h-2 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-sky-500">
+                        <div class="flex gap-2" id="brightness-buttons">
+                            <button type="button" data-brightness="0" class="flex-1 py-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 border border-slate-600 hover:border-sky-400 text-sm transition-all">0%</button>
+                            <button type="button" data-brightness="25" class="flex-1 py-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 border border-slate-600 hover:border-sky-400 text-sm transition-all">25%</button>
+                            <button type="button" data-brightness="50" class="flex-1 py-2.5 rounded-lg bg-sky-600 border border-sky-500 text-sm transition-all">50%</button>
+                            <button type="button" data-brightness="75" class="flex-1 py-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 border border-slate-600 hover:border-sky-400 text-sm transition-all">75%</button>
+                            <button type="button" data-brightness="100" class="flex-1 py-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 border border-slate-600 hover:border-sky-400 text-sm transition-all">100%</button>
+                        </div>
                     </div>
 
                     <!-- 屏幕配置 -->
                     <div class="bg-slate-800 rounded-xl p-6 border border-slate-700">
                         <h3 class="text-lg font-semibold mb-4">显示配置</h3>
                         <div class="space-y-3">
-                            <div>
-                                <label class="text-sm text-slate-400">翻页间隔 (秒)</label>
-                                <input type="number" id="cfg-page-interval" min="1" max="60" value="5" class="w-full mt-1 px-3 py-2 bg-slate-700 rounded-lg border border-slate-600 text-sm">
-                            </div>
                             <div>
                                 <label class="text-sm text-slate-400">息屏时间 (秒, 0=不息屏)</label>
                                 <input type="number" id="cfg-sleep-timeout" min="0" max="3600" value="30" class="w-full mt-1 px-3 py-2 bg-slate-700 rounded-lg border border-slate-600 text-sm">
@@ -881,7 +880,7 @@
                         </div>
                         <div>
                             <h3 class="text-xl font-bold text-white">FanControlServer Pro</h3>
-                            <p class="text-sm text-slate-400">版本 v2.0.5</p>
+                            <p class="text-sm text-slate-400">版本 v2.2.3</p>
                         </div>
                     </div>
                     <p class="text-sm text-slate-300 leading-relaxed">

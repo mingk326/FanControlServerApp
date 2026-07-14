@@ -643,6 +643,47 @@ func (c *Controller) SetFanCurve(id string, curve []model.CurvePoint) error {
 	return errors.New("未找到指定风扇")
 }
 
+// ApplyFanPreset applies a fan speed preset by matching PWM paths.
+// Preset 0=静音(70/120), 1=均衡(130/140), 2=强力(150/200), 3=暴力(240/250).
+// It sets matching fans to manual mode with the preset's PWM values.
+func (c *Controller) ApplyFanPreset(preset int) error {
+	presets := []struct{ pwm2, pwm3 int }{
+		{70, 120},   // 静音
+		{130, 140},  // 均衡
+		{150, 200},  // 强力
+		{240, 250},  // 暴力
+	}
+	if preset < 0 || preset >= len(presets) {
+		return fmt.Errorf("invalid preset %d", preset)
+	}
+
+	target := presets[preset]
+	cfg := c.store.Get()
+	changed := false
+
+	for i := range cfg.Fans {
+		pwmPath := cfg.Fans[i].PWMPath
+		if strings.Contains(pwmPath, "/pwm2") {
+			cfg.Fans[i].ManualPWM = target.pwm2
+			cfg.Fans[i].Mode = model.FanModeManual
+			changed = true
+			logrus.Infof("[控制器] 档位切换: 风扇 %s (pwm2) → 手动 PWM=%d", cfg.Fans[i].Name, target.pwm2)
+		} else if strings.Contains(pwmPath, "/pwm3") {
+			cfg.Fans[i].ManualPWM = target.pwm3
+			cfg.Fans[i].Mode = model.FanModeManual
+			changed = true
+			logrus.Infof("[控制器] 档位切换: 风扇 %s (pwm3) → 手动 PWM=%d", cfg.Fans[i].Name, target.pwm3)
+		}
+	}
+
+	if !changed {
+		logrus.Warnf("[控制器] 档位 %d 未匹配到 pwm2/pwm3 风扇", preset)
+		return nil
+	}
+
+	return c.store.Save(cfg)
+}
+
 // RemoveFan 从配置中移除指定风扇，并清理该风扇的历史曲线缓存。
 func (c *Controller) RemoveFan(id string) error {
 	cfg := c.store.Get()

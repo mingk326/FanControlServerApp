@@ -116,6 +116,9 @@ func main() {
 		logrus.Fatalf("[主程序] 启动控制器失败：%v", err)
 	}
 
+	// Start fan preset watcher (screen → file → backend sync)
+	api.StartFanPresetWatcher(controller.ApplyFanPreset)
+
 	router := api.NewRouter(webFS, controller, store, auth)
 	server := &http.Server{Handler: router}
 
@@ -140,6 +143,17 @@ func main() {
 			logrus.Fatalf("[主程序] HTTP 服务异常退出：%v", listenErr)
 		}
 	}()
+
+	// 首次安装/启动时自动启动屏幕触摸模式（延迟 2 秒等待服务就绪）
+	if gatewayMode {
+		go func() {
+			time.Sleep(2 * time.Second)
+			logrus.Info("[主程序] 自动启动屏幕触摸模式...")
+			if err := api.StartScreenDisplay(); err != nil {
+				logrus.Warnf("[主程序] 自动启动屏幕触摸模式失败：%v", err)
+			}
+		}()
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

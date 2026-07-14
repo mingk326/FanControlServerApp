@@ -81,7 +81,7 @@ func NewRouter(staticFS fs.FS, controller *service.Controller, store *service.St
 
 		// Screen control (read)
 		apiRead.GET("/screen/config", h.screenConfigGet)
-		apiRead.GET("/screen/preview", h.screenPreview)
+		apiRead.GET("/screen/status", h.screenStatus)
 		apiRead.GET("/screen/mirror/status", h.screenMirrorStatus)
 	}
 

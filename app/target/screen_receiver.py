@@ -47,14 +47,6 @@ os.environ["XDG_RUNTIME_DIR"] = "/tmp"
 os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
 
 
-def get_preview_path():
-    """Get the screenshot preview save path."""
-    pkgvar = os.environ.get("TRIM_PKGVAR")
-    if pkgvar:
-        return os.path.join(pkgvar, "screen_preview.png")
-    return "/tmp/r1_screen_preview.png"
-
-
 def signal_handler(signum, frame):
     """Handle SIGTERM/SIGINT for clean shutdown."""
     global running
@@ -213,23 +205,6 @@ def draw_frame(screen, jpeg_data, font_small, show_info, client_ip):
     pygame.display.flip()
 
 
-def save_preview(screen):
-    """Save a scaled screenshot preview to disk."""
-    import pygame
-    try:
-        small = pygame.transform.scale(screen, (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2))
-        path = get_preview_path()
-        d = os.path.dirname(path)
-        if d and not os.path.isdir(d):
-            try:
-                os.makedirs(d, exist_ok=True)
-            except Exception:
-                pass
-        pygame.image.save(small, path)
-    except Exception:
-        pass
-
-
 def main():
     global running, current_fps, fps_timer, frame_count
 
@@ -275,7 +250,6 @@ def main():
 
     # Rendering loop
     anim_phase = 0.0
-    last_preview_time = 0.0
     info_display_until = 0.0
     last_client_state = False
     clock = pygame.time.Clock()
@@ -312,11 +286,6 @@ def main():
             current_fps = frame_count_local / elapsed if elapsed > 0 else 0.0
             fps_timer = now
             frame_count = 0
-
-        # Save preview screenshot every 2 seconds
-        if now - last_preview_time >= 2.0:
-            save_preview(screen)
-            last_preview_time = now
 
         anim_phase += 0.05
         if anim_phase >= 4.0:

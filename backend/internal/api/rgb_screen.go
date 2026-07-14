@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -53,7 +52,6 @@ var (
 // ScreenConfig represents screen display configuration.
 type ScreenConfig struct {
 	EnabledPages []int  `json:"enabled_pages"`
-	PageInterval int    `json:"page_interval"`
 	SleepTimeout int    `json:"sleep_timeout"`
 	Brightness   int    `json:"brightness"`
 	ShowDate     bool   `json:"show_date"`
@@ -61,10 +59,9 @@ type ScreenConfig struct {
 }
 
 var defaultScreenConfig = ScreenConfig{
-	EnabledPages: []int{0, 1},
-	PageInterval: 5,
+	EnabledPages: []int{0, 1, 2},
 	SleepTimeout: 30,
-	Brightness:   80,
+	Brightness:   50,
 	ShowDate:     true,
 	Format24h:    false,
 }
@@ -238,22 +235,21 @@ func writeRGBState(mode, red, green, blue int) error {
 
 // ========== Screen script / config path helpers ==========
 
-// getScreenDisplayScript returns the path to screen_display.py.
-func getScreenDisplayScript() string {
+// getScreenSwitchScript returns the path to screen_switch.sh.
+func getScreenSwitchScript() string {
 	dest := os.Getenv("TRIM_APPDEST")
 	if dest != "" {
-		return filepath.Join(dest, "target", "screen_display.py")
+		return filepath.Join(dest, "target", "screen_switch.sh")
 	}
-	return "screen_display.py"
+	return "screen_switch.sh"
 }
 
-// getScreenMirrorScript returns the path to screen_receiver.py.
-func getScreenMirrorScript() string {
-	dest := os.Getenv("TRIM_APPDEST")
-	if dest != "" {
-		return filepath.Join(dest, "target", "screen_receiver.py")
+// getScreenLogPath returns the path for screen process logs.
+func getScreenLogPath() string {
+	if p := os.Getenv("TRIM_PKGVAR"); p != "" {
+		return filepath.Join(p, "screen_display.log")
 	}
-	return "screen_receiver.py"
+	return "/tmp/screen_display.log"
 }
 
 // getScreenConfigPath returns the path to screen_config.json.
@@ -278,17 +274,12 @@ func loadScreenConfig() ScreenConfig {
 		return cfg
 	}
 	_ = json.Unmarshal(data, &cfg)
-	if cfg.Brightness == 0 {
-		cfg.Brightness = 80
-	}
-	if cfg.PageInterval == 0 {
-		cfg.PageInterval = 5
-	}
-	if cfg.SleepTimeout == 0 {
-		cfg.SleepTimeout = 30
+	// Don't override sleep_timeout=0 (user may want to disable auto-blank)
+	if cfg.SleepTimeout < 0 {
+		cfg.SleepTimeout = 0
 	}
 	if len(cfg.EnabledPages) == 0 {
-		cfg.EnabledPages = []int{0, 1}
+		cfg.EnabledPages = []int{0, 1, 2}
 	}
 	return cfg
 }
@@ -302,8 +293,8 @@ func saveScreenConfig(cfg ScreenConfig) {
 	path := getScreenConfigPath()
 	_ = os.MkdirAll(filepath.Dir(path), 0755)
 	_ = os.WriteFile(path, data, 0644)
-	logrus.Infof("Screen config saved: pages=%v interval=%d timeout=%d brightness=%d",
-		cfg.EnabledPages, cfg.PageInterval, cfg.SleepTimeout, cfg.Brightness)
+	logrus.Infof("Screen config saved: pages=%v timeout=%d brightness=%d",
+		cfg.EnabledPages, cfg.SleepTimeout, cfg.Brightness)
 }
 
 // ========== Screen brightness helpers ==========
@@ -363,7 +354,7 @@ func setScreenBrightness(percent int) error {
 	return fmt.Errorf("no writable backlight device found")
 }
 
-// ========== Screen display process management ==========
+// ========== Screen process management (via screen_switch.sh) ==========
 
 // screenEnv returns the environment variables needed for SDL/Pygame based
 // screen scripts to run headless on the framebuffer.
@@ -379,81 +370,13 @@ func screenEnv() []string {
 	return env
 }
 
-// isScreenDisplayRunning reports whether the screen display process is
+// isScreenDisplayRunning reports whether the screen display (clock) process is
 // currently running.
 func isScreenDisplayRunning() bool {
 	screenDisplayLock.Lock()
 	defer screenDisplayLock.Unlock()
 	return screenDisplayRunning
 }
-
-// StartScreenDisplay starts the screen_display.py process.
-func StartScreenDisplay() error {
-	screenDisplayLock.Lock()
-	defer screenDisplayLock.Unlock()
-
-	if screenDisplayRunning {
-		return fmt.Errorf("screen display already running")
-	}
-
-	script := getScreenDisplayScript()
-	if _, err := os.Stat(script); err != nil {
-		return fmt.Errorf("screen_display.py not found at %s", script)
-	}
-
-	cmd := exec.Command("python3", script)
-	cmd.Env = screenEnv()
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("failed to start screen_display: %w", err)
-	}
-
-	screenDisplayCmd = cmd
-	screenDisplayRunning = true
-	logrus.Infof("Screen display started, PID=%d, script=%s", cmd.Process.Pid, script)
-
-	go func() {
-		cmd.Wait()
-		screenDisplayLock.Lock()
-		screenDisplayRunning = false
-		screenDisplayCmd = nil
-		screenDisplayLock.Unlock()
-		logrus.Info("Screen display process exited")
-	}()
-
-	return nil
-}
-
-// StopScreenDisplay stops the screen_display.py process if it is running.
-func StopScreenDisplay() error {
-	screenDisplayLock.Lock()
-	if !screenDisplayRunning || screenDisplayCmd == nil || screenDisplayCmd.Process == nil {
-		screenDisplayRunning = false
-		screenDisplayLock.Unlock()
-		return nil
-	}
-	if err := screenDisplayCmd.Process.Signal(syscall.SIGTERM); err != nil {
-		_ = screenDisplayCmd.Process.Kill()
-	}
-	screenDisplayLock.Unlock()
-
-	logrus.Info("Screen display stopping, waiting for process to exit...")
-	for i := 0; i < 30; i++ {
-		time.Sleep(100 * time.Millisecond)
-		screenDisplayLock.Lock()
-		if !screenDisplayRunning || screenDisplayCmd == nil {
-			screenDisplayLock.Unlock()
-			break
-		}
-		screenDisplayLock.Unlock()
-	}
-	logrus.Info("Screen display process exited")
-	return nil
-}
-
-// ========== Screen mirror process management ==========
 
 // isScreenMirrorRunning reports whether the screen mirror process is
 // currently running.
@@ -463,84 +386,179 @@ func isScreenMirrorRunning() bool {
 	return screenMirrorRunning
 }
 
-// StartScreenMirror starts the screen_receiver.py process. It first stops the
-// normal screen display to free the framebuffer.
-func StartScreenMirror() error {
-	screenMirrorLock.Lock()
-	if screenMirrorRunning {
-		screenMirrorLock.Unlock()
-		return nil
-	}
-	screenMirrorLock.Unlock()
-
-	// Stop screen display first to free the framebuffer.
-	if isScreenDisplayRunning() {
-		_ = StopScreenDisplay()
-		time.Sleep(200 * time.Millisecond)
-	}
-
-	screenMirrorLock.Lock()
-	defer screenMirrorLock.Unlock()
-
-	if screenMirrorRunning {
-		return nil
-	}
-
-	script := getScreenMirrorScript()
+// startScreenMode uses screen_switch.sh to kill ALL screen processes and start
+// the requested mode. The script uses `exec` to replace itself with the python
+// process, so the returned cmd tracks the actual python process.
+// mode: "clock" or "mirror"
+func startScreenMode(mode string) error {
+	script := getScreenSwitchScript()
 	if _, err := os.Stat(script); err != nil {
-		return fmt.Errorf("screen_receiver.py not found at %s", script)
+		return fmt.Errorf("screen_switch.sh not found at %s", script)
+	}
+	_ = os.Chmod(script, 0755)
+
+	// Check prerequisites
+	if _, err := exec.LookPath("python3"); err != nil {
+		return fmt.Errorf("python3 not found in PATH: %w", err)
+	}
+	checkCmd := exec.Command("python3", "-c", "import pygame; print(pygame.version.ver)")
+	checkCmd.Env = screenEnv()
+	if out, err := checkCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("python3-pygame not installed: %w (output: %s)", err, string(out))
 	}
 
-	cmd := exec.Command("python3", script)
+	// Check bash availability
+	if _, err := exec.LookPath("bash"); err != nil {
+		return fmt.Errorf("bash not found in PATH: %w", err)
+	}
+
+	// Create log file
+	logPath := getScreenLogPath()
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to create screen log file: %w", err)
+	}
+	fmt.Fprintf(logFile, "=== Screen %s starting at %s ===\n", mode, time.Now().Format(time.RFC3339))
+	fmt.Fprintf(logFile, "Script: %s, Mode: %s\n", script, mode)
+	fmt.Fprintf(logFile, "Env: TRIM_PKGVAR=%s TRIM_APPDEST=%s\n", os.Getenv("TRIM_PKGVAR"), os.Getenv("TRIM_APPDEST"))
+	logFile.Sync()
+
+	// Execute the switch script — it kills all screen processes then execs python3
+	cmd := exec.Command("bash", script, mode)
 	cmd.Env = screenEnv()
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("failed to start screen_mirror: %w", err)
+		logFile.Close()
+		return fmt.Errorf("failed to start screen %s: %w", mode, err)
 	}
 
-	screenMirrorCmd = cmd
-	screenMirrorRunning = true
-	logrus.Infof("Screen mirror started, PID=%d, script=%s", cmd.Process.Pid, script)
+	// Save PID for race-condition-safe cleanup
+	startedPID := cmd.Process.Pid
 
-	go func() {
-		cmd.Wait()
+	// Track the process in the appropriate state variable
+	if mode == "clock" {
+		screenDisplayLock.Lock()
+		screenDisplayCmd = cmd
+		screenDisplayRunning = true
+		screenDisplayLock.Unlock()
+		logrus.Infof("Screen display started via switch script, PID=%d, log=%s", startedPID, logPath)
+	} else {
 		screenMirrorLock.Lock()
-		screenMirrorRunning = false
-		screenMirrorCmd = nil
+		screenMirrorCmd = cmd
+		screenMirrorRunning = true
 		screenMirrorLock.Unlock()
-		logrus.Info("Screen mirror process exited")
+		logrus.Infof("Screen mirror started via switch script, PID=%d, log=%s", startedPID, logPath)
+	}
+
+	// Goroutine to wait for process exit and update state
+	// Uses PID check to avoid race condition with previous goroutines
+	go func() {
+		err := cmd.Wait()
+		if mode == "clock" {
+			screenDisplayLock.Lock()
+			// Only clear state if this is still the current cmd (avoids race with new start)
+			if screenDisplayCmd == cmd {
+				screenDisplayRunning = false
+				screenDisplayCmd = nil
+			}
+			screenDisplayLock.Unlock()
+			if err != nil {
+				logrus.Errorf("Screen display process exited with error: %v (see %s)", err, logPath)
+			} else {
+				logrus.Info("Screen display process exited cleanly")
+			}
+		} else {
+			screenMirrorLock.Lock()
+			if screenMirrorCmd == cmd {
+				screenMirrorRunning = false
+				screenMirrorCmd = nil
+			}
+			screenMirrorLock.Unlock()
+			logrus.Info("Screen mirror process exited")
+		}
+		logFile.Close()
 	}()
+
+	// Crash detection — wait long enough for the script to finish kill_all_screens
+	// (up to ~0.5s with sleep 0.3) plus python3 startup (~0.5s)
+	if mode == "clock" {
+		time.Sleep(2000 * time.Millisecond)
+		screenDisplayLock.Lock()
+		alive := screenDisplayRunning
+		screenDisplayLock.Unlock()
+		if !alive {
+			logData, _ := os.ReadFile(logPath)
+			return fmt.Errorf("screen display crashed immediately (log: %s)", string(logData))
+		}
+	}
 
 	return nil
 }
 
-// StopScreenMirror stops the screen_receiver.py process if it is running.
-func StopScreenMirror() error {
+// stopAllScreens uses screen_switch.sh to kill all screen processes without
+// starting a new one.
+func stopAllScreens() error {
+	script := getScreenSwitchScript()
+	if _, err := os.Stat(script); err != nil {
+		// Fallback: try pkill directly if script not found
+		_ = exec.Command("pkill", "-f", "screen_display.py").Run()
+		_ = exec.Command("pkill", "-f", "screen_receiver.py").Run()
+	} else {
+		_ = os.Chmod(script, 0755)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "bash", script, "stop")
+		cmd.Env = screenEnv()
+		_ = cmd.Run()
+	}
+
+	// Update states
+	screenDisplayLock.Lock()
+	screenDisplayRunning = false
+	screenDisplayCmd = nil
+	screenDisplayLock.Unlock()
+
 	screenMirrorLock.Lock()
-	if !screenMirrorRunning || screenMirrorCmd == nil || screenMirrorCmd.Process == nil {
-		screenMirrorRunning = false
-		screenMirrorLock.Unlock()
-		return nil
-	}
-	if err := screenMirrorCmd.Process.Signal(syscall.SIGTERM); err != nil {
-		_ = screenMirrorCmd.Process.Kill()
-	}
+	screenMirrorRunning = false
+	screenMirrorCmd = nil
 	screenMirrorLock.Unlock()
 
-	logrus.Info("Screen mirror stopping, waiting for process to exit...")
-	for i := 0; i < 30; i++ {
-		time.Sleep(100 * time.Millisecond)
-		screenMirrorLock.Lock()
-		if !screenMirrorRunning || screenMirrorCmd == nil {
-			screenMirrorLock.Unlock()
-			break
-		}
-		screenMirrorLock.Unlock()
-	}
-	logrus.Info("Screen mirror process exited")
+	logrus.Info("All screen processes stopped via switch script")
 	return nil
+}
+
+// StartScreenDisplay starts the screen clock display.
+// The switch script kills any existing screen process (including mirror) first.
+func StartScreenDisplay() error {
+	return startScreenMode("clock")
+}
+
+// StopScreenDisplay stops all screen processes.
+func StopScreenDisplay() error {
+	return stopAllScreens()
+}
+
+// StartScreenMirror starts the wireless display receiver.
+// The switch script kills any existing screen process (including clock) first.
+func StartScreenMirror() error {
+	// Restore brightness — the screen display may have set it to 0 during auto-blank
+	cfg := loadScreenConfig()
+	_ = setScreenBrightness(cfg.Brightness)
+	logrus.Infof("[Mirror] Restored brightness to %d%%", cfg.Brightness)
+	return startScreenMode("mirror")
+}
+
+// StopScreenMirror stops the mirror and auto-starts the clock display.
+func StopScreenMirror() error {
+	// startScreenMode("clock") kills everything (including mirror) then starts clock
+	return startScreenMode("clock")
+}
+
+// StopScreenMirrorNoAutoStart stops the mirror without auto-starting clock.
+func StopScreenMirrorNoAutoStart() error {
+	return stopAllScreens()
 }
 
 // ========== RGB handlers ==========
@@ -580,7 +598,8 @@ func (h *handler) rgbSet(c *gin.Context) {
 
 // ========== Screen handlers ==========
 
-// screenStart starts the screen_display.py process.
+// screenStart starts the screen clock display.
+// The switch script automatically kills any running mirror process first.
 func (h *handler) screenStart(c *gin.Context) {
 	if err := StartScreenDisplay(); err != nil {
 		logrus.Errorf("[API] 启动屏幕显示失败：%v", err)
@@ -590,7 +609,7 @@ func (h *handler) screenStart(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-// screenStop stops the screen_display.py process.
+// screenStop stops all screen processes (clock and mirror).
 func (h *handler) screenStop(c *gin.Context) {
 	if err := StopScreenDisplay(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -599,25 +618,16 @@ func (h *handler) screenStop(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-// screenOff turns off the screen by stopping the display process and blanking
-// the framebuffer.
+// screenOff turns off the screen by stopping all screen processes and
+// setting brightness to 0.
 func (h *handler) screenOff(c *gin.Context) {
-	StopScreenDisplay()
-	time.Sleep(200 * time.Millisecond)
-
-	blankPath := "/sys/class/graphics/fb0/blank"
-	err := os.WriteFile(blankPath, []byte("4"), 0644)
-	if err != nil {
-		logrus.Warnf("[API] 通过 sysfs 息屏失败：%v，尝试 setterm", err)
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "setterm", "--blank", "force")
-		if err2 := cmd.Run(); err2 != nil {
-			logrus.Errorf("[API] 息屏失败：sysfs=%v, setterm=%v", err, err2)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed: %v", err2)})
-			return
-		}
-	}
+	_ = stopAllScreens()
+	time.Sleep(300 * time.Millisecond)
+	_ = setScreenBrightness(0)
+	// Persist brightness=0 so screenStatus can detect "已熄屏"
+	cfg := loadScreenConfig()
+	cfg.Brightness = 0
+	saveScreenConfig(cfg)
 	logrus.Info("[API] 屏幕已关闭")
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
@@ -631,8 +641,13 @@ func (h *handler) screenWake(c *gin.Context) {
 		_ = exec.CommandContext(ctx, "setterm", "--blank", "poke").Run()
 	}
 	cfg := loadScreenConfig()
+	// 如果配置亮度为 0（熄屏时写入），恢复到默认 50%
+	if cfg.Brightness == 0 {
+		cfg.Brightness = 50
+		saveScreenConfig(cfg)
+	}
 	_ = setScreenBrightness(cfg.Brightness)
-	logrus.Info("[API] 屏幕已唤醒")
+	logrus.Infof("[API] 屏幕已唤醒，亮度=%d%%", cfg.Brightness)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -649,16 +664,13 @@ func (h *handler) screenConfigSet(c *gin.Context) {
 		return
 	}
 	if cfg.Brightness == 0 {
-		cfg.Brightness = 80
+		cfg.Brightness = 50
 	}
-	if cfg.PageInterval == 0 {
-		cfg.PageInterval = 5
-	}
-	if cfg.SleepTimeout == 0 {
-		cfg.SleepTimeout = 30
+	if cfg.SleepTimeout < 0 {
+		cfg.SleepTimeout = 0
 	}
 	if len(cfg.EnabledPages) == 0 {
-		cfg.EnabledPages = []int{0, 1}
+		cfg.EnabledPages = []int{0, 1, 2}
 	}
 	saveScreenConfig(cfg)
 	_ = setScreenBrightness(cfg.Brightness)
@@ -666,39 +678,10 @@ func (h *handler) screenConfigSet(c *gin.Context) {
 	// Restart screen display if running to pick up new config.
 	if isScreenDisplayRunning() {
 		logrus.Info("[API] 重启屏幕显示以应用新配置")
-		_ = StopScreenDisplay()
-		time.Sleep(500 * time.Millisecond)
 		_ = StartScreenDisplay()
 	}
 
 	c.JSON(http.StatusOK, gin.H{"ok": true})
-}
-
-// screenPreview returns the latest screen_preview.png if it exists and is
-// fresh (within 10 seconds).
-func (h *handler) screenPreview(c *gin.Context) {
-	configPath := getScreenConfigPath()
-	previewPath := filepath.Join(filepath.Dir(configPath), "screen_preview.png")
-
-	info, err := os.Stat(previewPath)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "no preview available"})
-		return
-	}
-	if time.Since(info.ModTime()) > 10*time.Second {
-		c.JSON(http.StatusNotFound, gin.H{"error": "preview expired"})
-		return
-	}
-
-	data, err := os.ReadFile(previewPath)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "no preview available"})
-		return
-	}
-
-	c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
-	c.Header("Pragma", "no-cache")
-	c.Data(http.StatusOK, "image/png", data)
 }
 
 // screenBrightness sets the screen backlight brightness.
@@ -756,4 +739,83 @@ func (h *handler) screenMirrorStatus(c *gin.Context) {
 		"running": isScreenMirrorRunning(),
 		"port":    9876,
 	})
+}
+
+// screenStatus returns the current screen mode status.
+// Possible states: "off", "mirror", "clock", "default"
+func (h *handler) screenStatus(c *gin.Context) {
+	// 亮度为 0 = 熄屏，优先级最高，无论哪个进程在运行
+	brightness := loadScreenConfig().Brightness
+	if brightness == 0 {
+		c.JSON(http.StatusOK, gin.H{"status": "off", "label": "已熄屏"})
+		return
+	}
+	// brightness > 0
+	if isScreenMirrorRunning() {
+		c.JSON(http.StatusOK, gin.H{"status": "mirror", "label": "无线显示器模式"})
+		return
+	}
+	if isScreenDisplayRunning() {
+		c.JSON(http.StatusOK, gin.H{"status": "clock", "label": "屏幕触摸模式"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "default", "label": "飞牛默认界面"})
+}
+
+// ========== Fan Preset Watcher ==========
+
+// getFanPresetPath returns the path to fan_preset.json.
+func getFanPresetPath() string {
+	if p := os.Getenv("TRIM_PKGVAR"); p != "" {
+		return filepath.Join(p, "fan_preset.json")
+	}
+	if p := os.Getenv("TRIM_APPDEST"); p != "" {
+		return filepath.Join(p, "target", "fan_preset.json")
+	}
+	return "fan_preset.json"
+}
+
+// StartFanPresetWatcher starts a goroutine that checks fan_preset.json every 2 seconds.
+// When a new preset is detected, it calls applyPreset() to update fan mode and PWM.
+// The controller's existing loop will then broadcast the updated state via WebSocket.
+func StartFanPresetWatcher(applyPreset func(int) error) {
+	logrus.Info("Fan preset watcher started (checking every 2s)")
+
+	go func() {
+		var prevMtime int64 = 0
+		var prevPreset int = -1
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			path := getFanPresetPath()
+			info, err := os.Stat(path)
+			if err != nil {
+				continue
+			}
+			mtime := info.ModTime().UnixNano()
+			if mtime == prevMtime {
+				continue // No change
+			}
+			prevMtime = mtime
+
+			data, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			var p struct {
+				Preset int `json:"preset"`
+			}
+			if err := json.Unmarshal(data, &p); err != nil {
+				continue
+			}
+			if p.Preset == prevPreset {
+				continue // Same preset value, file just re-touched
+			}
+			prevPreset = p.Preset
+			logrus.Infof("Fan preset changed: %d", p.Preset)
+			if err := applyPreset(p.Preset); err != nil {
+				logrus.Errorf("Failed to apply fan preset: %v", err)
+			}
+		}
+	}()
 }

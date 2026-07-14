@@ -2142,34 +2142,36 @@ async function loadScreenState() {
         const resp = await fetch(`${API_BASE}/screen/config`);
         const cfg = await resp.json();
         if (!cfg.error) {
-            (document.getElementById('cfg-page-interval') as HTMLInputElement).value = String(cfg.page_interval || 5);
-            (document.getElementById('cfg-sleep-timeout') as HTMLInputElement).value = String(cfg.sleep_timeout || 30);
+            (document.getElementById('cfg-sleep-timeout') as HTMLInputElement).value = String(cfg.sleep_timeout != null ? cfg.sleep_timeout : 30);
             (document.getElementById('cfg-show-date') as HTMLInputElement).checked = cfg.show_date !== false;
             (document.getElementById('cfg-24h-format') as HTMLInputElement).checked = cfg['24h_format'] === true;
-            (document.getElementById('screen-brightness') as HTMLInputElement).value = String(cfg.brightness || 80);
-            document.getElementById('brightness-val')!.textContent = `${cfg.brightness || 80}%`;
+            const brightness = cfg.brightness != null ? cfg.brightness : 50;
+            document.getElementById('brightness-val')!.textContent = `${brightness}%`;
+            updateBrightnessButtons(brightness);
         }
-        refreshScreenPreview();
         checkMirrorStatus();
+        refreshScreenModeStatus();
     } catch (e) { console.error('Load screen state failed:', e); }
 }
 
-let previewObjectUrl: string | null = null;
-async function refreshScreenPreview() {
+// 屏幕状态指示器
+const SCREEN_MODE_COLORS: Record<string, string> = {
+    mirror:  'bg-sky-400',
+    clock:   'bg-green-400',
+    off:     'bg-slate-500',
+    default: 'bg-amber-400',
+};
+
+async function refreshScreenModeStatus() {
     try {
-        const resp = await fetch(`${API_BASE}/screen/preview`);
-        if (!resp.ok) {
-            document.getElementById('screen-preview-img')!.style.display = 'none';
-            document.getElementById('screen-preview-placeholder')!.style.display = 'block';
-            return;
+        const resp = await fetch(`${API_BASE}/screen/status`);
+        const data = await resp.json();
+        const labelEl = document.getElementById('screen-mode-label');
+        const dotEl = document.getElementById('screen-mode-indicator');
+        if (labelEl) labelEl.textContent = data.label || '未知';
+        if (dotEl) {
+            dotEl.className = 'w-3 h-3 rounded-full transition-colors ' + (SCREEN_MODE_COLORS[data.status] || 'bg-slate-500');
         }
-        const blob = await resp.blob();
-        if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
-        previewObjectUrl = URL.createObjectURL(blob);
-        const img = document.getElementById('screen-preview-img') as HTMLImageElement;
-        img.src = previewObjectUrl;
-        img.style.display = 'block';
-        document.getElementById('screen-preview-placeholder')!.style.display = 'none';
     } catch (e) { /* ignore */ }
 }
 
@@ -2178,48 +2180,61 @@ document.getElementById('screen-start-btn')?.addEventListener('click', async () 
     const resp = await fetch(`${API_BASE}/screen/start`, { method: 'POST' });
     const data = await resp.json();
     document.getElementById('screen-status')!.textContent = data.message || data.error || '';
-    setTimeout(refreshScreenPreview, 3000);
+    refreshScreenModeStatus();
+    setTimeout(refreshScreenModeStatus, 1500);
 });
 
 document.getElementById('screen-stop-btn')?.addEventListener('click', async () => {
     const resp = await fetch(`${API_BASE}/screen/stop`, { method: 'POST' });
     const data = await resp.json();
     document.getElementById('screen-status')!.textContent = data.message || data.error || '';
+    refreshScreenModeStatus();
+    setTimeout(refreshScreenModeStatus, 500);
 });
 
 document.getElementById('screen-off-btn')?.addEventListener('click', async () => {
     await fetch(`${API_BASE}/screen/off`, { method: 'POST' });
+    refreshScreenModeStatus();
+    setTimeout(refreshScreenModeStatus, 500);
 });
 
 document.getElementById('screen-wake-btn')?.addEventListener('click', async () => {
     await fetch(`${API_BASE}/screen/wake`, { method: 'POST' });
-    setTimeout(refreshScreenPreview, 1000);
+    refreshScreenModeStatus();
 });
 
-document.getElementById('screen-refresh-preview')?.addEventListener('click', refreshScreenPreview);
+// 亮度控制（5档按钮）
+function updateBrightnessButtons(brightness: number) {
+    document.querySelectorAll('#brightness-buttons button').forEach(btn => {
+        const val = +(btn as HTMLElement).dataset.brightness!;
+        if (val === brightness) {
+            btn.className = 'flex-1 py-2.5 rounded-lg bg-sky-600 border border-sky-500 text-sm transition-all';
+        } else {
+            btn.className = 'flex-1 py-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 border border-slate-600 hover:border-sky-400 text-sm transition-all';
+        }
+    });
+}
 
-// 亮度控制
-document.getElementById('screen-brightness')?.addEventListener('input', async (e) => {
-    const val = +(e.target as HTMLInputElement).value;
-    document.getElementById('brightness-val')!.textContent = `${val}%`;
-});
-
-document.getElementById('screen-brightness')?.addEventListener('change', async (e) => {
-    const val = +(e.target as HTMLInputElement).value;
-    await fetch(`${API_BASE}/screen/brightness`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ brightness: val })
+document.querySelectorAll('#brightness-buttons button').forEach(btn => {
+    btn.addEventListener('click', async () => {
+        const val = +(btn as HTMLElement).dataset.brightness!;
+        document.getElementById('brightness-val')!.textContent = `${val}%`;
+        updateBrightnessButtons(val);
+        await fetch(`${API_BASE}/screen/brightness`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ brightness: val })
+        });
+        refreshScreenModeStatus();
     });
 });
 
 // 保存屏幕配置
 document.getElementById('screen-save-config')?.addEventListener('click', async () => {
     const cfg = {
-        enabled_pages: [0, 1],
-        page_interval: +(document.getElementById('cfg-page-interval') as HTMLInputElement).value,
+        enabled_pages: [0, 1, 2],
         sleep_timeout: +(document.getElementById('cfg-sleep-timeout') as HTMLInputElement).value,
-        brightness: +(document.getElementById('screen-brightness') as HTMLInputElement).value,
+        brightness: parseInt(document.getElementById('brightness-val')!.textContent || '50'),
         show_date: (document.getElementById('cfg-show-date') as HTMLInputElement).checked,
         '24h_format': (document.getElementById('cfg-24h-format') as HTMLInputElement).checked
     };
@@ -2236,12 +2251,16 @@ document.getElementById('mirror-start-btn')?.addEventListener('click', async () 
     const resp = await fetch(`${API_BASE}/screen/mirror/start`, { method: 'POST' });
     const data = await resp.json();
     document.getElementById('mirror-status')!.textContent = data.message || data.error || '';
+    refreshScreenModeStatus();
+    setTimeout(refreshScreenModeStatus, 1500);
 });
 
 document.getElementById('mirror-stop-btn')?.addEventListener('click', async () => {
     const resp = await fetch(`${API_BASE}/screen/mirror/stop`, { method: 'POST' });
     const data = await resp.json();
     document.getElementById('mirror-status')!.textContent = data.message || data.error || '';
+    refreshScreenModeStatus();
+    setTimeout(refreshScreenModeStatus, 1500);
 });
 
 async function checkMirrorStatus() {
@@ -2252,9 +2271,10 @@ async function checkMirrorStatus() {
     } catch (e) { /* ignore */ }
 }
 
-// 定时刷新屏幕预览
+// 定时刷新屏幕状态（每 3 秒，仅当屏幕页面可见时）
 setInterval(() => {
     if (!document.getElementById('page-screen')?.classList.contains('hidden')) {
-        refreshScreenPreview();
+        refreshScreenModeStatus();
+        checkMirrorStatus();
     }
-}, 5000);
+}, 3000);

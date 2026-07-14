@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """
-R1 Tool Screen Display v8.0
+R1 Tool Screen Display v9.0
 Page 0: Clock (time + date + weekday + fan info)
-Page 1: CPU (temp ring + usage bars + fan + uptime)
+Page 1: CPU (temp ring + usage bars + HDD temp + fan + uptime)
+Page 2: Fan control (4 preset buttons)
 
 Features:
+- Three-page navigation: [CPU] ← [Clock] → [Fan]
 - Smooth page transition with ease-out cubic animation (0.3s)
 - Page follows finger during swipe (real-time tracking)
 - Page only switches AFTER finger lifts AND swipe distance > 80px threshold
 - 60 FPS rendering
 - Pre-rendered page surfaces
-- Data collection thread (CPU temp, CPU usage, memory, fan RPM/PWM)
+- Data collection thread (CPU temp, CPU usage, memory, fan RPM/PWM, HDD temp)
 - Signal handler for SIGTERM/SIGINT
 - Config file reading (JSON) with hot-reload every 3 seconds (mtime check)
-- Config-driven: page_interval, sleep_timeout, show_date, 24h_format, enabled_pages
-- Screenshot capture for web preview (every 2 seconds, 50% scale = 188x480)
+- Config-driven: sleep_timeout, show_date, 24h_format, enabled_pages, brightness
 - Touch wake from sleep mode
 """
 
@@ -51,12 +52,33 @@ COLOR_YELLOW = (251, 191, 36)
 # ========== Pages ==========
 PAGE_CLOCK = 0
 PAGE_CPU = 1
-PAGE_COUNT = 2
+PAGE_FAN = 2
+PAGE_COUNT = 3
+
+# ========== Fan Presets ==========
+FAN_PRESETS = [
+    {"name": "静音", "pwm2": 70,  "pwm3": 120, "color": COLOR_GREEN},
+    {"name": "均衡", "pwm2": 130, "pwm3": 140, "color": COLOR_ACCENT},
+    {"name": "强力", "pwm2": 150, "pwm3": 200, "color": COLOR_ORANGE},
+    {"name": "暴力", "pwm2": 240, "pwm3": 250, "color": COLOR_RED},
+]
+FAN_PWM2_PATH = "/sys/class/hwmon/hwmon7/pwm2"
+FAN_PWM3_PATH = "/sys/class/hwmon/hwmon7/pwm3"
+
+# Fan button layout (2x2 grid)
+FAN_BTN_MARGIN_X = 30
+FAN_BTN_MARGIN_Y = 220
+FAN_BTN_GAP = 16
+FAN_BTN_W = (SCREEN_WIDTH - FAN_BTN_MARGIN_X * 2 - FAN_BTN_GAP) // 2  # 147
+FAN_BTN_H = 160
+FAN_BTN_ROW2_Y = FAN_BTN_MARGIN_Y + FAN_BTN_H + 24  # 404
+
+# Current preset index (-1 = none selected)
+current_fan_preset = -1
 
 # ========== Default Config ==========
 DEFAULT_CONFIG = {
-    "enabled_pages": [0, 1],
-    "page_interval": 10,
+    "enabled_pages": [0, 1, 2],
     "sleep_timeout": 60,
     "brightness": 50,
     "show_date": True,
@@ -87,18 +109,12 @@ anim_switch_page = -1  # page to switch to after animation completes
 screen_blanked = False
 last_touch_time = 0.0
 
-# Auto-switch state
-last_page_switch_time = 0.0
-
 # Config state
 config = dict(DEFAULT_CONFIG)
 config_path = ""
 config_last_mtime = 0
 config_last_check = 0.0
 last_applied_brightness = -1
-
-# Screenshot state
-last_screenshot_time = 0.0
 
 # ========== Data Cache ==========
 data_lock = threading.Lock()
@@ -108,6 +124,8 @@ data_cache = {
     "mem_usage": 0.0,
     "fan_rpm": 0,
     "fan_pwm": 0,
+    "hdd_temp": 0.0,
+    "hdd_name": "",
 }
 
 WEEKDAY_MAP = {
@@ -140,14 +158,6 @@ def get_config_path():
     return os.path.join(os.getcwd(), "screen_config.json")
 
 
-def get_preview_path():
-    """Determine screenshot preview path based on environment variables."""
-    trim_pkgvar = os.environ.get("TRIM_PKGVAR")
-    if trim_pkgvar:
-        return os.path.join(trim_pkgvar, "screen_preview.png")
-    return "/tmp/r1_screen_preview.png"
-
-
 def load_config():
     """Load config from JSON file if it has been modified."""
     global config_last_mtime, config, current_page, last_applied_brightness
@@ -174,11 +184,11 @@ def load_config():
 
         # Validate enabled_pages
         if not isinstance(new_config["enabled_pages"], list) or len(new_config["enabled_pages"]) == 0:
-            new_config["enabled_pages"] = [0, 1]
+            new_config["enabled_pages"] = [0, 1, 2]
         # Filter to only valid page indices
         new_config["enabled_pages"] = [p for p in new_config["enabled_pages"] if 0 <= p < PAGE_COUNT]
         if len(new_config["enabled_pages"]) == 0:
-            new_config["enabled_pages"] = [0, 1]
+            new_config["enabled_pages"] = [0, 1, 2]
 
         config.clear()
         config.update(new_config)
@@ -228,30 +238,93 @@ def set_brightness(value):
         pass
 
 
-# ========== Screen Blank/Wake ==========
+# ========== Screen Blank/Wake (Gradual Brightness Fade) ==========
+
+# Reference to screen surface for software blanking
+_screen_ref = None
+
+# Fade animation state
+# fade_state: "none", "fading_out", "fading_in"
+fade_state = "none"
+fade_start_time = 0.0
+fade_duration = 1.0  # seconds
+fade_from_brightness = 0  # start brightness for fade
+fade_to_brightness = 0    # target brightness for fade
+current_fade_brightness = 0  # current brightness during fade
+
+
+def set_screen_ref(s):
+    """Store reference to screen surface for software blanking."""
+    global _screen_ref
+    _screen_ref = s
+
 
 def blank_screen():
-    """Blank the screen to save power (write '4' to fb blank)."""
-    global screen_blanked
-    try:
-        with open(FB_BLANK_PATH, 'w') as f:
-            f.write("4")
-        screen_blanked = True
-        print("Screen blanked (sleep)", file=sys.stderr)
-    except Exception as e:
-        print(f"Blank error: {e}", file=sys.stderr)
+    """Start gradual brightness fade to 0 over 1 second."""
+    global fade_state, fade_start_time, fade_from_brightness, fade_to_brightness
+    global current_fade_brightness, screen_blanked
+
+    if screen_blanked or fade_state == "fading_out":
+        return
+
+    target_brightness = config.get("brightness", 50)
+    current_fade_brightness = target_brightness
+    fade_from_brightness = target_brightness
+    fade_to_brightness = 0
+    fade_start_time = time.time()
+    fade_state = "fading_out"
+    print(f"Screen fading out: {target_brightness}% -> 0% over {fade_duration}s", file=sys.stderr)
 
 
 def wake_screen():
-    """Wake the screen from sleep (write '0' to fb blank)."""
-    global screen_blanked
-    try:
-        with open(FB_BLANK_PATH, 'w') as f:
-            f.write("0")
-        screen_blanked = False
-        print("Screen woke up", file=sys.stderr)
-    except Exception as e:
-        print(f"Wake error: {e}", file=sys.stderr)
+    """Start gradual brightness fade from 0 to configured brightness over 1 second."""
+    global fade_state, fade_start_time, fade_from_brightness, fade_to_brightness
+    global current_fade_brightness, screen_blanked
+    global last_touch_time
+
+    last_touch_time = time.time()
+
+    if fade_state == "fading_in":
+        return
+
+    target_brightness = config.get("brightness", 50)
+    current_fade_brightness = 0
+    fade_from_brightness = 0
+    fade_to_brightness = target_brightness
+    fade_start_time = time.time()
+    fade_state = "fading_in"
+    screen_blanked = False
+    print(f"Screen fading in: 0% -> {target_brightness}% over {fade_duration}s", file=sys.stderr)
+
+
+def update_fade():
+    """Update fade animation. Called every frame from main loop.
+    Returns True if a fade is in progress (main loop should continue after rendering)."""
+    global fade_state, current_fade_brightness, screen_blanked
+
+    if fade_state == "none":
+        return False
+
+    elapsed = time.time() - fade_start_time
+    progress = min(1.0, elapsed / fade_duration)
+
+    if fade_state == "fading_out":
+        current_fade_brightness = int(fade_from_brightness * (1.0 - progress))
+        set_brightness(current_fade_brightness)
+        if progress >= 1.0:
+            fade_state = "none"
+            screen_blanked = True
+            current_fade_brightness = 0
+            print("Screen fade out complete (blanked)", file=sys.stderr)
+    elif fade_state == "fading_in":
+        current_fade_brightness = int(fade_to_brightness * progress)
+        set_brightness(current_fade_brightness)
+        if progress >= 1.0:
+            fade_state = "none"
+            current_fade_brightness = fade_to_brightness
+            print(f"Screen fade in complete ({fade_to_brightness}%)", file=sys.stderr)
+
+    return True
 
 
 # ========== Data Collection ==========
@@ -350,6 +423,52 @@ def read_fan():
     return 0, 0
 
 
+def read_hdd_temp():
+    """Read HDD temperature from kernel drivetemp hwmon, fallback to smartctl."""
+    # Try drivetemp hwmon first
+    try:
+        for hwmon in os.listdir("/sys/class/hwmon"):
+            try:
+                with open(f"/sys/class/hwmon/{hwmon}/name", 'r') as f:
+                    name = f.read().strip()
+                if name == "drivetemp":
+                    for fn in os.listdir(f"/sys/class/hwmon/{hwmon}"):
+                        if fn.startswith("temp") and fn.endswith("_input"):
+                            try:
+                                with open(f"/sys/class/hwmon/{hwmon}/{fn}", 'r') as fh:
+                                    val = int(fh.read().strip()) / 1000.0
+                                    if val > 0:
+                                        return val, "drivetemp"
+                            except:
+                                continue
+            except:
+                continue
+    except:
+        pass
+
+    # Fallback to smartctl
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["smartctl", "-A", "/dev/sda"],
+            capture_output=True, text=True, timeout=5
+        )
+        for line in result.stdout.split('\n'):
+            if 'Temperature_Celsius' in line or 'Temperature' in line:
+                parts = line.split()
+                for part in parts:
+                    try:
+                        val = float(part)
+                        if 0 < val < 100:
+                            return val, "smartctl"
+                    except:
+                        continue
+    except:
+        pass
+
+    return 0.0, ""
+
+
 def data_collector():
     """Background thread that collects system data every second."""
     while running:
@@ -358,12 +477,15 @@ def data_collector():
             usage = read_cpu_usage()
             mem = read_mem_usage()
             rpm, pwm = read_fan()
+            hdd_temp, hdd_name = read_hdd_temp()
             with data_lock:
                 data_cache["cpu_temp"] = temp
                 data_cache["cpu_usage"] = usage
                 data_cache["mem_usage"] = mem
                 data_cache["fan_rpm"] = rpm
                 data_cache["fan_pwm"] = pwm
+                data_cache["hdd_temp"] = hdd_temp
+                data_cache["hdd_name"] = hdd_name
         except Exception as e:
             print(f"Data error: {e}", file=sys.stderr)
         time.sleep(1.0)
@@ -499,6 +621,7 @@ def render_cpu_page(surf, fonts):
         mem_usage = data_cache["mem_usage"]
         rpm = data_cache["fan_rpm"]
         pwm = data_cache["fan_pwm"]
+        hdd_temp = data_cache["hdd_temp"]
 
     # Temperature ring
     cx = SCREEN_WIDTH // 2
@@ -531,9 +654,28 @@ def render_cpu_page(surf, fonts):
     surf.blit(val_str, (SCREEN_WIDTH - 40 - val_str.get_width(), y))
     draw_progress_bar(surf, 40, y + 25, SCREEN_WIDTH - 80, 10, mem_usage, COLOR_GREEN)
 
+    # HDD Temperature
+    if hdd_temp > 0:
+        y = 580
+        hdd_color = get_temp_color(hdd_temp)
+        card_rect = pygame.Rect(40, y, SCREEN_WIDTH - 80, 70)
+        draw_rounded_rect(surf, card_rect, 12, COLOR_CARD)
+        hdd_label = fonts['small'].render("硬盘温度", True, COLOR_TEXT_DIM)
+        surf.blit(hdd_label, (55, y + 12))
+        hdd_val = fonts['large'].render(f"{hdd_temp:.0f}°C", True, hdd_color)
+        surf.blit(hdd_val, (55, y + 32))
+    else:
+        y = 580
+        card_rect = pygame.Rect(40, y, SCREEN_WIDTH - 80, 70)
+        draw_rounded_rect(surf, card_rect, 12, COLOR_CARD)
+        hdd_label = fonts['small'].render("硬盘温度", True, COLOR_TEXT_DIM)
+        surf.blit(hdd_label, (55, y + 12))
+        hdd_val = fonts['medium'].render("N/A", True, COLOR_TEXT_DIM)
+        surf.blit(hdd_val, (55, y + 35))
+
     # Fan card
     if rpm > 0:
-        y = 590
+        y = 670
         card_rect = pygame.Rect(40, y, SCREEN_WIDTH - 80, 100)
         draw_rounded_rect(surf, card_rect, 12, COLOR_CARD)
         surf.blit(fonts['small'].render("风扇转速", True, COLOR_TEXT_DIM), (55, y + 12))
@@ -586,6 +728,142 @@ def draw_page_indicator(surf, page_idx):
             pygame.draw.circle(surf, COLOR_TEXT_DIM, (x, y), 3)
 
 
+# ========== Fan Preset Page ==========
+
+def get_fan_preset_path():
+    """Determine fan preset file path."""
+    trim_pkgvar = os.environ.get("TRIM_PKGVAR")
+    if trim_pkgvar:
+        return os.path.join(trim_pkgvar, "fan_preset.json")
+    trim_appdest = os.environ.get("TRIM_APPDEST")
+    if trim_appdest:
+        return os.path.join(trim_appdest, "target", "fan_preset.json")
+    return os.path.join(os.getcwd(), "fan_preset.json")
+
+
+def write_fan_preset(preset_idx):
+    """Write PWM values to sysfs and save preset to file for backend sync."""
+    global current_fan_preset
+    if preset_idx < 0 or preset_idx >= len(FAN_PRESETS):
+        return
+    preset = FAN_PRESETS[preset_idx]
+    current_fan_preset = preset_idx
+
+    # Write PWM values directly to sysfs for immediate response
+    try:
+        with open(FAN_PWM2_PATH, 'w') as f:
+            f.write(str(preset["pwm2"]))
+    except Exception as e:
+        print(f"Failed to write pwm2: {e}", file=sys.stderr)
+    try:
+        with open(FAN_PWM3_PATH, 'w') as f:
+            f.write(str(preset["pwm3"]))
+    except Exception as e:
+        print(f"Failed to write pwm3: {e}", file=sys.stderr)
+
+    # Write preset to file for Go backend to pick up
+    try:
+        preset_data = {
+            "preset": preset_idx,
+            "name": preset["name"],
+            "pwm2": preset["pwm2"],
+            "pwm3": preset["pwm3"],
+            "timestamp": time.time()
+        }
+        preset_path = get_fan_preset_path()
+        preset_dir = os.path.dirname(preset_path)
+        if preset_dir and not os.path.exists(preset_dir):
+            os.makedirs(preset_dir, exist_ok=True)
+        with open(preset_path, 'w') as f:
+            json.dump(preset_data, f)
+        print(f"Fan preset saved: {preset['name']}", file=sys.stderr)
+    except Exception as e:
+        print(f"Failed to save preset file: {e}", file=sys.stderr)
+
+
+def handle_fan_tap(x, y):
+    """Check if tap landed on a fan preset button."""
+    # Row 1: buttons 0 and 1
+    for i in range(2):
+        btn_x = FAN_BTN_MARGIN_X + i * (FAN_BTN_W + FAN_BTN_GAP)
+        btn_y = FAN_BTN_MARGIN_Y
+        if btn_x <= x <= btn_x + FAN_BTN_W and btn_y <= y <= btn_y + FAN_BTN_H:
+            write_fan_preset(i)
+            return True
+    # Row 2: buttons 2 and 3
+    for i in range(2):
+        btn_x = FAN_BTN_MARGIN_X + i * (FAN_BTN_W + FAN_BTN_GAP)
+        btn_y = FAN_BTN_ROW2_Y
+        if btn_x <= x <= btn_x + FAN_BTN_W and btn_y <= y <= btn_y + FAN_BTN_H:
+            write_fan_preset(i + 2)
+            return True
+    return False
+
+
+def render_fan_page(surf, fonts):
+    """Render fan control page with 4 preset buttons."""
+    import pygame
+
+    surf.fill(COLOR_BG)
+
+    # Title
+    title = fonts['large'].render("风扇控制", True, COLOR_TEXT)
+    surf.blit(title, ((SCREEN_WIDTH - title.get_width()) // 2, 60))
+
+    subtitle = fonts['small'].render("点击选择档位", True, COLOR_TEXT_DIM)
+    surf.blit(subtitle, ((SCREEN_WIDTH - subtitle.get_width()) // 2, 120))
+
+    # Draw 4 preset buttons in 2x2 grid
+    for i, preset in enumerate(FAN_PRESETS):
+        col = i % 2
+        row = i // 2
+        btn_x = FAN_BTN_MARGIN_X + col * (FAN_BTN_W + FAN_BTN_GAP)
+        btn_y = FAN_BTN_MARGIN_Y + row * (FAN_BTN_H + 24)
+        color = preset["color"]
+        is_selected = (i == current_fan_preset)
+
+        # Button background
+        if is_selected:
+            # Selected: filled with preset color
+            pygame.draw.rect(surf, color, (btn_x, btn_y, FAN_BTN_W, FAN_BTN_H),
+                           border_radius=16)
+            text_color = COLOR_BG
+        else:
+            # Not selected: dark card with colored border
+            pygame.draw.rect(surf, COLOR_CARD, (btn_x, btn_y, FAN_BTN_W, FAN_BTN_H),
+                           border_radius=16)
+            pygame.draw.rect(surf, color, (btn_x, btn_y, FAN_BTN_W, FAN_BTN_H),
+                           width=2, border_radius=16)
+            text_color = COLOR_TEXT
+
+        # Preset name
+        name_surf = fonts['medium'].render(preset["name"], True, text_color)
+        surf.blit(name_surf, (btn_x + (FAN_BTN_W - name_surf.get_width()) // 2,
+                              btn_y + 30))
+
+        # PWM values
+        pwm_text = f"PWM2: {preset['pwm2']}"
+        pwm_surf = fonts['small'].render(pwm_text, True, text_color)
+        surf.blit(pwm_surf, (btn_x + (FAN_BTN_W - pwm_surf.get_width()) // 2,
+                             btn_y + 80))
+
+        pwm_text2 = f"PWM3: {preset['pwm3']}"
+        pwm_surf2 = fonts['small'].render(pwm_text2, True, text_color)
+        surf.blit(pwm_surf2, (btn_x + (FAN_BTN_W - pwm_surf2.get_width()) // 2,
+                              btn_y + 110))
+
+        # Selected indicator
+        if is_selected:
+            check = fonts['medium'].render("✓", True, text_color)
+            surf.blit(check, (btn_x + FAN_BTN_W - 30, btn_y + 8))
+
+    # Swipe hint
+    hint = fonts['tiny'].render("← 左滑返回时钟", True, COLOR_TEXT_DIM)
+    surf.blit(hint, ((SCREEN_WIDTH - hint.get_width()) // 2, SCREEN_HEIGHT - 40))
+
+    draw_page_indicator(surf, PAGE_FAN)
+
+
 # ========== Swipe Handling ==========
 
 def on_touch_down(x, y):
@@ -633,17 +911,20 @@ def on_touch_move(x, y):
 
     # Clamp offset to valid range based on current page
     if current_page == PAGE_CLOCK:
-        # Page 0: can only swipe left (negative offset) if CPU page is enabled
-        if PAGE_CPU in enabled:
-            finger_offset = max(-SCREEN_WIDTH, min(0, dx))
-        else:
-            finger_offset = 0.0
+        # Page 0 (center): swipe left → CPU (negative), swipe right → Fan (positive)
+        min_off = -SCREEN_WIDTH if PAGE_CPU in enabled else 0
+        max_off = SCREEN_WIDTH if PAGE_FAN in enabled else 0
+        finger_offset = max(min_off, min(max_off, dx))
+    elif current_page == PAGE_CPU:
+        # Page 1 (left): swipe right → Clock (positive)
+        max_off = SCREEN_WIDTH if PAGE_CLOCK in enabled else 0
+        finger_offset = min(max_off, max(0, dx))
+    elif current_page == PAGE_FAN:
+        # Page 2 (right): swipe left → Clock (negative)
+        min_off = -SCREEN_WIDTH if PAGE_CLOCK in enabled else 0
+        finger_offset = max(min_off, min(0, dx))
     else:
-        # Page 1: can only swipe right (positive offset) if Clock page is enabled
-        if PAGE_CLOCK in enabled:
-            finger_offset = min(SCREEN_WIDTH, max(0, dx))
-        else:
-            finger_offset = 0.0
+        finger_offset = 0.0
 
     swipe_last_x = x
     swipe_last_time = time.time()
@@ -664,26 +945,49 @@ def on_touch_up(x, y):
     # Determine target based on swipe distance and enabled pages
     if current_page == PAGE_CLOCK:
         if dx < -SWIPE_THRESHOLD and PAGE_CPU in enabled:
-            # Swipe left enough -> go to CPU page
-            anim_start_offset = finger_offset  # negative
+            # Swipe left → CPU page
+            anim_start_offset = finger_offset
             anim_target_offset = -SCREEN_WIDTH
             anim_switch_page = PAGE_CPU
+        elif dx > SWIPE_THRESHOLD and PAGE_FAN in enabled:
+            # Swipe right → Fan page
+            anim_start_offset = finger_offset
+            anim_target_offset = SCREEN_WIDTH
+            anim_switch_page = PAGE_FAN
         else:
-            # Not enough or target disabled -> snap back
+            anim_start_offset = finger_offset
+            anim_target_offset = 0.0
+            anim_switch_page = -1
+    elif current_page == PAGE_CPU:
+        if dx > SWIPE_THRESHOLD and PAGE_CLOCK in enabled:
+            # Swipe right → Clock page
+            anim_start_offset = finger_offset
+            anim_target_offset = SCREEN_WIDTH
+            anim_switch_page = PAGE_CLOCK
+        else:
+            anim_start_offset = finger_offset
+            anim_target_offset = 0.0
+            anim_switch_page = -1
+    elif current_page == PAGE_FAN:
+        if dx < -SWIPE_THRESHOLD and PAGE_CLOCK in enabled:
+            # Swipe left → Clock page
+            anim_start_offset = finger_offset
+            anim_target_offset = -SCREEN_WIDTH
+            anim_switch_page = PAGE_CLOCK
+        elif abs(dx) < 10:
+            # Tap on fan page: check button hit
+            handle_fan_tap(x, y)
+            anim_start_offset = finger_offset
+            anim_target_offset = 0.0
+            anim_switch_page = -1
+        else:
             anim_start_offset = finger_offset
             anim_target_offset = 0.0
             anim_switch_page = -1
     else:
-        if dx > SWIPE_THRESHOLD and PAGE_CLOCK in enabled:
-            # Swipe right enough -> go to Clock page
-            anim_start_offset = finger_offset  # positive
-            anim_target_offset = SCREEN_WIDTH
-            anim_switch_page = PAGE_CLOCK
-        else:
-            # Not enough or target disabled -> snap back
-            anim_start_offset = finger_offset
-            anim_target_offset = 0.0
-            anim_switch_page = -1
+        anim_start_offset = finger_offset
+        anim_target_offset = 0.0
+        anim_switch_page = -1
 
     # Start animation
     animating = True
@@ -694,7 +998,7 @@ def on_touch_up(x, y):
 def update_animation(dt):
     """Update page transition animation with ease-out cubic."""
     global animating, anim_elapsed, current_page, anim_switch_page
-    global finger_offset, last_page_switch_time
+    global finger_offset
 
     if not animating:
         return
@@ -719,7 +1023,6 @@ def update_animation(dt):
         # Switch page if needed
         if anim_switch_page >= 0:
             current_page = anim_switch_page
-            last_page_switch_time = time.time()
         anim_switch_page = -1
 
 
@@ -728,62 +1031,6 @@ def get_render_offset():
     if swipe_active or animating:
         return finger_offset
     return 0.0
-
-
-def auto_switch_page():
-    """Auto-switch to the next enabled page (used by page_interval timer)."""
-    global animating, anim_start_offset, anim_target_offset
-    global anim_elapsed, anim_switch_page, finger_offset
-
-    enabled = config.get("enabled_pages", [0, 1])
-    if len(enabled) <= 1:
-        return
-
-    # Find current page index in enabled list
-    try:
-        idx = enabled.index(current_page)
-    except ValueError:
-        idx = 0
-
-    # Next page (wrap around)
-    next_idx = (idx + 1) % len(enabled)
-    next_page = enabled[next_idx]
-
-    if next_page == current_page:
-        return
-
-    # Determine animation direction
-    if next_page > current_page:
-        # Moving forward: swipe left animation
-        anim_start_offset = 0.0
-        anim_target_offset = -SCREEN_WIDTH
-    else:
-        # Moving backward: swipe right animation
-        anim_start_offset = 0.0
-        anim_target_offset = SCREEN_WIDTH
-
-    anim_switch_page = next_page
-    animating = True
-    anim_elapsed = 0.0
-    finger_offset = 0.0
-
-
-# ========== Screenshot ==========
-
-def save_screenshot(screen):
-    """Save a downscaled screenshot (50% = 188x480) for web preview."""
-    import pygame
-    try:
-        preview_path = get_preview_path()
-        # Ensure target directory exists
-        preview_dir = os.path.dirname(preview_path)
-        if preview_dir and not os.path.exists(preview_dir):
-            os.makedirs(preview_dir, exist_ok=True)
-        # Scale to 50% to reduce file size
-        small = pygame.transform.scale(screen, (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2))
-        pygame.image.save(small, preview_path)
-    except Exception as e:
-        print(f"Screenshot error: {e}", file=sys.stderr)
 
 
 # ========== Main ==========
@@ -797,9 +1044,15 @@ def init_pygame():
             (SCREEN_WIDTH, SCREEN_HEIGHT),
             pygame.FULLSCREEN | pygame.NOFRAME
         )
-    except Exception:
-        screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+    except Exception as e:
+        print(f"Fullscreen init failed: {e}, trying without FULLSCREEN", file=sys.stderr)
+        try:
+            screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+        except Exception as e2:
+            print(f"Display init failed completely: {e2}", file=sys.stderr)
+            raise
     pygame.mouse.set_visible(False)
+    print(f"Pygame initialized: {screen.get_size()}", file=sys.stderr)
     return screen
 
 
@@ -834,7 +1087,7 @@ def signal_handler(signum, frame):
 def main():
     import pygame
     global running
-    global last_touch_time, last_page_switch_time, last_screenshot_time
+    global last_touch_time
     global config_path, config_last_check
 
     init_env()
@@ -845,6 +1098,7 @@ def main():
     config_last_check = time.time()
 
     screen = init_pygame()
+    set_screen_ref(screen)
     fonts = init_fonts()
 
     signal.signal(signal.SIGTERM, signal_handler)
@@ -857,8 +1111,6 @@ def main():
     clock = pygame.time.Clock()
     last_time = time.time()
     last_touch_time = time.time()
-    last_page_switch_time = time.time()
-    last_screenshot_time = time.time()
 
     # Pre-render surfaces for both pages
     page_surfaces = [pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT)) for _ in range(PAGE_COUNT)]
@@ -893,26 +1145,24 @@ def main():
                 pos = (int(event.x * SCREEN_WIDTH), int(event.y * SCREEN_HEIGHT))
                 on_touch_up(pos[0], pos[1])
 
-        # If screen is blanked (sleeping), skip rendering to save CPU
-        if screen_blanked:
+        # If screen is fully blanked (sleeping), skip rendering to save CPU
+        if screen_blanked and fade_state == "none":
             clock.tick(10)  # Lower FPS when sleeping
             continue
 
-        # Check sleep timeout
-        sleep_timeout = config.get("sleep_timeout", 0)
-        if sleep_timeout > 0:
-            if now - last_touch_time > sleep_timeout:
-                blank_screen()
-                clock.tick(10)
-                continue
+        # Check sleep timeout (only if not already fading or blanked)
+        if fade_state == "none" and not screen_blanked:
+            sleep_timeout = config.get("sleep_timeout", 0)
+            if sleep_timeout > 0:
+                if now - last_touch_time > sleep_timeout:
+                    blank_screen()
+                    # Don't continue — keep rendering during fade-out
 
-        # Auto-switch pages (if page_interval > 0 and multiple pages enabled)
-        page_interval = config.get("page_interval", 0)
-        enabled = config.get("enabled_pages", [0, 1])
-        if (page_interval > 0 and not swipe_active and not animating
-                and len(enabled) > 1):
-            if now - last_page_switch_time >= page_interval:
-                auto_switch_page()
+        # Update fade animation (adjusts brightness gradually)
+        fading = update_fade()
+
+        # Get enabled pages for this frame
+        enabled = config.get("enabled_pages", [0, 1, 2])
 
         # Update animation
         update_animation(dt)
@@ -922,6 +1172,8 @@ def main():
             render_clock_page(page_surfaces[PAGE_CLOCK], fonts)
         if PAGE_CPU in enabled:
             render_cpu_page(page_surfaces[PAGE_CPU], fonts)
+        if PAGE_FAN in enabled:
+            render_fan_page(page_surfaces[PAGE_FAN], fonts)
 
         # Get current offset
         offset = get_render_offset()
@@ -930,24 +1182,28 @@ def main():
         screen.fill(COLOR_BG)
 
         if current_page == PAGE_CLOCK:
-            # Clock is main page
+            # Clock is center page
             screen.blit(page_surfaces[PAGE_CLOCK], (int(offset), 0))
-            # If swiping left, show CPU page coming in from right
-            if offset < 0:
+            if offset < 0 and PAGE_CPU in enabled:
+                # Swiping left: CPU page comes from right
                 screen.blit(page_surfaces[PAGE_CPU], (int(offset) + SCREEN_WIDTH, 0))
-        else:
-            # CPU is main page
+            elif offset > 0 and PAGE_FAN in enabled:
+                # Swiping right: Fan page comes from left
+                screen.blit(page_surfaces[PAGE_FAN], (int(offset) - SCREEN_WIDTH, 0))
+        elif current_page == PAGE_CPU:
+            # CPU is left page
             screen.blit(page_surfaces[PAGE_CPU], (int(offset), 0))
-            # If swiping right, show Clock page coming in from left
-            if offset > 0:
+            if offset > 0 and PAGE_CLOCK in enabled:
+                # Swiping right: Clock page comes from left
                 screen.blit(page_surfaces[PAGE_CLOCK], (int(offset) - SCREEN_WIDTH, 0))
+        elif current_page == PAGE_FAN:
+            # Fan is right page
+            screen.blit(page_surfaces[PAGE_FAN], (int(offset), 0))
+            if offset < 0 and PAGE_CLOCK in enabled:
+                # Swiping left: Clock page comes from right
+                screen.blit(page_surfaces[PAGE_CLOCK], (int(offset) + SCREEN_WIDTH, 0))
 
         pygame.display.flip()
-
-        # Save screenshot for web preview every 2 seconds
-        if now - last_screenshot_time >= 2.0:
-            last_screenshot_time = now
-            save_screenshot(screen)
 
         clock.tick(FPS)
 
@@ -960,4 +1216,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import traceback
+    try:
+        main()
+    except Exception as e:
+        print(f"FATAL ERROR: {e}", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        import sys
+        sys.exit(1)
