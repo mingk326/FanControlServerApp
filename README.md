@@ -335,13 +335,7 @@ I2C 控制器地址：`0x26`，默认总线：`1`（R1 设备）
  </picture>
 </a>
 
-## 支持项目
 
-如果这个项目对你有帮助，欢迎请作者喝杯咖啡
-
-<a href="./docs/images/donate-qrcode.png">
-    <img src="./docs/images/donate-qrcode.png" width="360" alt="打赏二维码" />
-</a>
 
 ## License
 
